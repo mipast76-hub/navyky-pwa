@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="cs">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#0f172a" />
+  <link rel="manifest" href="manifest.json" />
+  <title>Návyky – PWA prototyp</title>
+  <style>
+    :root { --bg:#0f172a; --card:#1e293b; --txt:#f8fafc; --mut:#94a3b8; --acc:#22c55e; --warn:#f59e0b; --bdr:#334155; }
+    body { margin:0; font-family:system-ui,sans-serif; background:var(--bg); color:var(--txt); }
+    .wrap { max-width:720px; margin:0 auto; padding:16px; }
+    header { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; }
+    .tabs { display:flex; gap:8px; margin:14px 0; }
+    button { background:var(--card); color:var(--txt); border:1px solid var(--bdr); border-radius:8px; padding:8px 12px; cursor:pointer; }
+    button.active { background:var(--acc); color:#052e16; border-color:var(--acc); font-weight:600; }
+    .card { background:var(--card); border:1px solid var(--bdr); border-radius:12px; padding:12px 14px; margin-bottom:10px; display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; }
+    .mut { color:var(--mut); font-size:0.9rem; }
+    .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+    input, select { background:var(--bg); color:var(--txt); border:1px solid var(--bdr); border-radius:8px; padding:8px; }
+    .badge { font-size:0.75rem; padding:2px 8px; border-radius:999px; background:#0f172a; border:1px solid var(--bdr); color:var(--mut); }
+    .done { border-color:var(--acc); }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1 style="margin:0;font-size:1.35rem;">Návyky</h1>
+      <div class="mut" id="dateLabel"></div>
+    </div>
+    <div class="row">
+      <button id="prevDay">&lt;</button>
+      <input type="date" id="datePicker" />
+      <button id="nextDay">&gt;</button>
+    </div>
+  </header>
+
+  <div class="tabs">
+    <button class="tab active" data-tab="today">Dnes</button>
+    <button class="tab" data-tab="stats">Statistiky (7 dní)</button>
+    <button class="tab" data-tab="manage">Správa návyků</button>
+  </div>
+
+  <div id="view"></div>
+</div>
+
+<script>
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker?.register("sw.js");
+  });
+}
+
+const KEY = "habits_pwa_v1";
+const todayISO = () => new Date().toISOString().slice(0,10);
+
+const seed = {
+  habits: [
+    { id: "h1", title: "Čtení knihy", type: "number", target: 20, unit: "stran", status: "active" },
+    { id: "h2", title: "Chůze / kroky", type: "number", target: 8000, unit: "kroků", status: "active" },
+    { id: "h3", title: "Protažení", type: "boolean", target: 1, unit: "", status: "active" },
+    { id: "h4", title: "Záloha hesel", type: "boolean", target: 1, unit: "", status: "mastered" }
+  ],
+  logs: {} // logs[date][habitId] = number (for boolean: 1 or 0)
+};
+
+let state = JSON.parse(localStorage.getItem(KEY) || "null") || seed;
+let currentDate = todayISO();
+let activeTab = "today";
+
+const save = () => localStorage.setItem(KEY, JSON.stringify(state));
+const getVal = (d, id) => (state.logs[d] && state.logs[d][id]) || 0;
+const setVal = (d, id, v) => {
+  state.logs[d] = state.logs[d] || {};
+  state.logs[d][id] = Math.max(0, Number(v) || 0);
+  save();
+  render();
+};
+
+const shiftDate = (iso, delta) => {
+  const dt = new Date(iso + "T12:00:00");
+  dt.setDate(dt.getDate() + delta);
+  return dt.toISOString().slice(0,10);
+};
+
+function renderToday() {
+  const active = state.habits.filter(h => h.status === "active");
+  if (!active.length) return `<p class="mut">Žádné aktivní návyky pro tento den.</p>`;
+  return active.map(h => {
+    const val = getVal(currentDate, h.id);
+    const done = h.type === "boolean" ? val >= 1 : val >= h.target;
+    const ctrl = h.type === "boolean"
+      ? `<button onclick="setVal('${currentDate}','${h.id}',${done ? 0 : 1})">${done ? "Splněno ✓" : "Označit"}</button>`
+      : `<button onclick="setVal('${currentDate}','${h.id}',${val + Math.max(1, Math.round(h.target/4))})">+krok</button>
+         <input type="number" style="width:90px" value="${val}" onchange="setVal('${currentDate}','${h.id}',this.value)" />
+         <span class="mut">/ ${h.target} ${h.unit}</span>`;
+    return `<div class="card ${done ? "done" : ""}">
+      <div><strong>${h.title}</strong> <span class="badge">${h.type === "boolean" ? "ANO/NE" : "Rozsah"}</span></div>
+      <div class="row">${ctrl}</div>
+    </div>`;
+  }).join("");
+}
+
+function renderStats() {
+  const days = Array.from({length:7}, (_,i) => shiftDate(currentDate, i - 6));
+  const active = state.habits.filter(h => h.status === "active");
+  const rows = active.map(h => {
+    const hits = days.filter(d => h.type === "boolean" ? getVal(d,h.id)>=1 : getVal(d,h.id)>=h.target).length;
+    const pct = Math.round((hits / 7) * 100);
+    return `<div class="card"><div><strong>${h.title}</strong><div class="mut">Splněno ${hits}/7 dní</div></div><strong>${pct}%</strong></div>`;
+  }).join("");
+  const mastered = state.habits.filter(h => h.status === "mastered").map(h => `<span class="badge">${h.title}</span>`).join(" ");
+  return rows + `<div class="card" style="display:block"><strong>Trvale platné návyky (bez denního zápisu)</strong><div class="row" style="margin-top:8px">${mastered || '<span class="mut">Žádné</span>'}</div></div>`;
+}
+
+function renderManage() {
+  const form = `<form class="card" onsubmit="addHabit(event)">
+    <input id="nTitle" placeholder="Název návyku" required />
+    <select id="nType" onchange="toggleTarget()">
+      <option value="boolean">ANO / NE</option>
+      <option value="number">Rozsah (číslo)</option>
+    </select>
+    <input id="nTarget" type="number" placeholder="Cíl" value="10" style="width:80px;display:none" />
+    <input id="nUnit" placeholder="Jednotka" style="width:90px;display:none" />
+    <button type="submit">Přidat</button>
+  </form>`;
+
+  const list = state.habits.map(h => `
+    <div class="card">
+      <div><strong>${h.title}</strong> <span class="badge">${h.status}</span></div>
+      <div class="row">
+        <select onchange="setStatus('${h.id}',this.value)">
+          <option value="active" ${h.status==="active"?"selected":""}>Aktivní</option>
+          <option value="paused" ${h.status==="paused"?"selected":""}>Přerušeno</option>
+          <option value="mastered" ${h.status==="mastered"?"selected":""}>Trvale platný</option>
+        </select>
+      </div>
+    </div>`).join("");
+  return form + list;
+}
+
+window.toggleTarget = () => {
+  const isNum = document.getElementById("nType").value === "number";
+  document.getElementById("nTarget").style.display = isNum ? "inline-block" : "none";
+  document.getElementById("nUnit").style.display = isNum ? "inline-block" : "none";
+};
+window.addHabit = (e) => {
+  e.preventDefault();
+  const title = document.getElementById("nTitle").value.trim();
+  const type = document.getElementById("nType").value;
+  const target = Number(document.getElementById("nTarget").value) || 1;
+  const unit = document.getElementById("nUnit").value.trim();
+  if (!title) return;
+  state.habits.push({ id: "h_" + Date.now(), title, type, target, unit, status: "active" });
+  save(); render();
+};
+window.setStatus = (id, status) => {
+  const h = state.habits.find(x => x.id === id);
+  if (h) { h.status = status; save(); render(); }
+};
+
+function render() {
+  document.getElementById("datePicker").value = currentDate;
+  document.getElementById("dateLabel").textContent = "Vybraný den: " + currentDate;
+  document.querySelectorAll(".tab").forEach(b => b.classList.toggle("active", b.dataset.tab === activeTab));
+  const v = document.getElementById("view");
+  v.innerHTML = activeTab === "today" ? renderToday() : activeTab === "stats" ? renderStats() : renderManage();
+}
+
+document.querySelectorAll(".tab").forEach(b => b.onclick = () => { activeTab = b.dataset.tab; render(); });
+document.getElementById("prevDay").onclick = () => { currentDate = shiftDate(currentDate, -1); render(); };
+document.getElementById("nextDay").onclick = () => { currentDate = shiftDate(currentDate, 1); render(); };
+document.getElementById("datePicker").onchange = (e) => { if (e.target.value) { currentDate = e.target.value; render(); } };
+render();
+</script>
+</body>
+</html>
