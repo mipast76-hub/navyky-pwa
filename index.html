@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="theme-color" content="#0f172a" />
   <link rel="manifest" href="manifest.json" />
-  <title>Návyky – PWA prototyp</title>
+  <title>Návyky – PWA + Supabase</title>
   <style>
     :root { --bg:#0f172a; --card:#1e293b; --txt:#f8fafc; --mut:#94a3b8; --acc:#22c55e; --warn:#f59e0b; --bdr:#334155; }
     body { margin:0; font-family:system-ui,sans-serif; background:var(--bg); color:var(--txt); }
@@ -36,6 +36,18 @@
     </div>
   </header>
 
+  <div class="card" id="authBar" style="margin-top:12px;">
+    <div id="authStatus" class="mut">Režim: pouze lokálně</div>
+    <div class="row" id="authControls">
+      <input id="emailInput" type="email" placeholder="e-mail" style="width:170px" />
+      <input id="passInput" type="password" placeholder="heslo" style="width:130px" />
+      <button id="btnSignIn" type="button">Přihlásit</button>
+      <button id="btnSignUp" type="button">Registrovat</button>
+      <button id="btnSync" type="button" style="display:none">Sync</button>
+      <button id="btnSignOut" type="button" style="display:none">Odhlásit</button>
+    </div>
+  </div>
+
   <div class="tabs">
     <button class="tab active" data-tab="today">Dnes</button>
     <button class="tab" data-tab="stats">Statistiky (7 dní)</button>
@@ -45,54 +57,192 @@
   <div id="view"></div>
 </div>
 
-<script>
+<script type="module">
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+
+// Doplňte své hodnoty ze Supabase -> Project Settings -> API
+const SUPABASE_URL = "https://TVUJ-PROJEKT.supabase.co";
+const SUPABASE_ANON_KEY = "TVUJ_ANON_KEY";
+const sb = (SUPABASE_URL.includes("TVUJ-PROJEKT")) ? null : createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+
 if ("serviceWorker" in navigator) {
-  window.addEventListener("load", () => {
-    navigator.serviceWorker?.register("sw.js");
-  });
+  window.addEventListener("load", () => navigator.serviceWorker?.register("sw.js"));
 }
 
-const KEY = "habits_pwa_v1";
-const todayISO = () => new Date().toISOString().slice(0,10);
+const KEY = "habits_pwa_v2";
+const todayISO = () => new Date().toISOString().slice(0, 10);
+const nowISO = () => new Date().toISOString();
 
 const seed = {
   habits: [
-    { id: "h1", title: "Čtení knihy", type: "number", target: 20, unit: "stran", status: "active" },
-    { id: "h2", title: "Chůze / kroky", type: "number", target: 8000, unit: "kroků", status: "active" },
-    { id: "h3", title: "Protažení", type: "boolean", target: 1, unit: "", status: "active" },
-    { id: "h4", title: "Záloha hesel", type: "boolean", target: 1, unit: "", status: "mastered" }
+    { id: "h1", title: "Čtení knihy", type: "number", target: 20, unit: "stran", status: "active", updated_at: nowISO(), deleted_at: null },
+    { id: "h2", title: "Chůze / kroky", type: "number", target: 8000, unit: "kroků", status: "active", updated_at: nowISO(), deleted_at: null },
+    { id: "h3", title: "Protažení", type: "boolean", target: 1, unit: "", status: "active", updated_at: nowISO(), deleted_at: null },
+    { id: "h4", title: "Záloha hesel", type: "boolean", target: 1, unit: "", status: "mastered", updated_at: nowISO(), deleted_at: null }
   ],
-  logs: {} // logs[date][habitId] = number (for boolean: 1 or 0)
+  logs: {}, // logs[date][habitId] = { value: number, updated_at: string }
+  lastSyncAt: null
 };
 
 let state = JSON.parse(localStorage.getItem(KEY) || "null") || seed;
 let currentDate = todayISO();
 let activeTab = "today";
+let sessionUser = null;
+let syncing = false;
 
-const save = () => localStorage.setItem(KEY, JSON.stringify(state));
-const getVal = (d, id) => (state.logs[d] && state.logs[d][id]) || 0;
-const setVal = (d, id, v) => {
+const saveLocal = () => localStorage.setItem(KEY, JSON.stringify(state));
+
+const getLogEntry = (d, id) => {
+  const raw = state.logs?.[d]?.[id];
+  if (raw == null) return { value: 0, updated_at: "1970-01-01T00:00:00.000Z" };
+  return typeof raw === "number" ? { value: raw, updated_at: nowISO() } : raw;
+};
+
+const getVal = (d, id) => Number(getLogEntry(d, id).value) || 0;
+
+window.setVal = async (d, id, v) => {
+  const num = Math.max(0, Number(v) || 0);
+  const ts = nowISO();
   state.logs[d] = state.logs[d] || {};
-  state.logs[d][id] = Math.max(0, Number(v) || 0);
-  save();
+  state.logs[d][id] = { value: num, updated_at: ts };
+  saveLocal();
   render();
+  if (sessionUser && sb) {
+    await sb.from("habit_logs").upsert({
+      user_id: sessionUser.id,
+      habit_id: id,
+      log_date: d,
+      value: num,
+      updated_at: ts,
+      deleted_at: null
+    }, { onConflict: "user_id,habit_id,log_date" });
+  }
 };
 
 const shiftDate = (iso, delta) => {
   const dt = new Date(iso + "T12:00:00");
   dt.setDate(dt.getDate() + delta);
-  return dt.toISOString().slice(0,10);
+  return dt.toISOString().slice(0, 10);
 };
 
+async function syncWithCloud() {
+  if (!sb || !sessionUser || syncing) return;
+  syncing = true;
+  setStatus("Synchronizuji…");
+  try {
+    // 1. Push lokální návyky
+    const habitRows = state.habits.map(h => ({
+      id: h.id,
+      user_id: sessionUser.id,
+      title: h.title,
+      type: h.type,
+      target: Number(h.target) || 1,
+      unit: h.unit || "",
+      status: h.status || "active",
+      updated_at: h.updated_at || nowISO(),
+      deleted_at: h.deleted_at || null
+    }));
+    if (habitRows.length) {
+      const { error } = await sb.from("habits").upsert(habitRows, { onConflict: "user_id,id" });
+      if (error) throw error;
+    }
+
+    // 2. Push lokální záznamy
+    const logRows = [];
+    for (const [d, byHabit] of Object.entries(state.logs || {})) {
+      for (const [habitId, entry] of Object.entries(byHabit || {})) {
+        const e = typeof entry === "number" ? { value: entry, updated_at: nowISO() } : entry;
+        logRows.push({
+          user_id: sessionUser.id,
+          habit_id: habitId,
+          log_date: d,
+          value: Number(e.value) || 0,
+          updated_at: e.updated_at || nowISO(),
+          deleted_at: null
+        });
+      }
+    }
+    if (logRows.length) {
+      const { error } = await sb.from("habit_logs").upsert(logRows, { onConflict: "user_id,habit_id,log_date" });
+      if (error) throw error;
+    }
+
+    // 3. Pull aktuální stav ze serveru (LWW podle updated_at)
+    const { data: remoteHabits, error: hErr } = await sb.from("habits").select("*").eq("user_id", sessionUser.id);
+    if (hErr) throw hErr;
+
+    const mapHabits = new Map(state.habits.map(h => [h.id, h]));
+    for (const rh of remoteHabits || []) {
+      const local = mapHabits.get(rh.id);
+      if (!local || new Date(rh.updated_at) >= new Date(local.updated_at || 0)) {
+        mapHabits.set(rh.id, {
+          id: rh.id,
+          title: rh.title,
+          type: rh.type,
+          target: Number(rh.target),
+          unit: rh.unit || "",
+          status: rh.status,
+          updated_at: rh.updated_at,
+          deleted_at: rh.deleted_at
+        });
+      }
+    }
+    state.habits = Array.from(mapHabits.values());
+
+    const { data: remoteLogs, error: lErr } = await sb.from("habit_logs").select("*").eq("user_id", sessionUser.id);
+    if (lErr) throw lErr;
+
+    for (const rl of remoteLogs || []) {
+      if (rl.deleted_at) continue;
+      const d = rl.log_date;
+      state.logs[d] = state.logs[d] || {};
+      const local = getLogEntry(d, rl.habit_id);
+      if (new Date(rl.updated_at) >= new Date(local.updated_at || 0)) {
+        state.logs[d][rl.habit_id] = { value: Number(rl.value) || 0, updated_at: rl.updated_at };
+      }
+    }
+
+    state.lastSyncAt = nowISO();
+    saveLocal();
+    render();
+    setStatus(`Přihlášen: ${sessionUser.email} · Sync: ${new Date(state.lastSyncAt).toLocaleTimeString("cs-CZ")}`);
+  } catch (err) {
+    setStatus(`Chyba syncu: ${err.message}`);
+  } finally {
+    syncing = false;
+  }
+}
+
+function setStatus(text) {
+  document.getElementById("authStatus").textContent = text;
+}
+
+function updateAuthUI() {
+  const loggedIn = Boolean(sessionUser);
+  document.getElementById("emailInput").style.display = loggedIn ? "none" : "inline-block";
+  document.getElementById("passInput").style.display = loggedIn ? "none" : "inline-block";
+  document.getElementById("btnSignIn").style.display = loggedIn ? "none" : "inline-block";
+  document.getElementById("btnSignUp").style.display = loggedIn ? "none" : "inline-block";
+  document.getElementById("btnSync").style.display = loggedIn ? "inline-block" : "none";
+  document.getElementById("btnSignOut").style.display = loggedIn ? "inline-block" : "none";
+  if (!sb) {
+    setStatus("Doplňte SUPABASE_URL a SUPABASE_ANON_KEY v kódu");
+  } else if (loggedIn) {
+    setStatus(`Přihlášen: ${sessionUser.email}${state.lastSyncAt ? " · Sync: " + new Date(state.lastSyncAt).toLocaleTimeString("cs-CZ") : ""}`);
+  } else {
+    setStatus("Režim: pouze lokálně (přihlaste se pro sync)");
+  }
+}
+
 function renderToday() {
-  const active = state.habits.filter(h => h.status === "active");
+  const active = state.habits.filter(h => !h.deleted_at && h.status === "active");
   if (!active.length) return `<p class="mut">Žádné aktivní návyky pro tento den.</p>`;
   return active.map(h => {
     const val = getVal(currentDate, h.id);
     const done = h.type === "boolean" ? val >= 1 : val >= h.target;
     const ctrl = h.type === "boolean"
       ? `<button onclick="setVal('${currentDate}','${h.id}',${done ? 0 : 1})">${done ? "Splněno ✓" : "Označit"}</button>`
-      : `<button onclick="setVal('${currentDate}','${h.id}',${val + Math.max(1, Math.round(h.target/4))})">+krok</button>
+      : `<button onclick="setVal('${currentDate}','${h.id}',${val + Math.max(1, Math.round(h.target / 4))})">+krok</button>
          <input type="number" style="width:90px" value="${val}" onchange="setVal('${currentDate}','${h.id}',this.value)" />
          <span class="mut">/ ${h.target} ${h.unit}</span>`;
     return `<div class="card ${done ? "done" : ""}">
@@ -103,14 +253,14 @@ function renderToday() {
 }
 
 function renderStats() {
-  const days = Array.from({length:7}, (_,i) => shiftDate(currentDate, i - 6));
-  const active = state.habits.filter(h => h.status === "active");
+  const days = Array.from({ length: 7 }, (_, i) => shiftDate(currentDate, i - 6));
+  const active = state.habits.filter(h => !h.deleted_at && h.status === "active");
   const rows = active.map(h => {
-    const hits = days.filter(d => h.type === "boolean" ? getVal(d,h.id)>=1 : getVal(d,h.id)>=h.target).length;
+    const hits = days.filter(d => h.type === "boolean" ? getVal(d, h.id) >= 1 : getVal(d, h.id) >= h.target).length;
     const pct = Math.round((hits / 7) * 100);
     return `<div class="card"><div><strong>${h.title}</strong><div class="mut">Splněno ${hits}/7 dní</div></div><strong>${pct}%</strong></div>`;
   }).join("");
-  const mastered = state.habits.filter(h => h.status === "mastered").map(h => `<span class="badge">${h.title}</span>`).join(" ");
+  const mastered = state.habits.filter(h => !h.deleted_at && h.status === "mastered").map(h => `<span class="badge">${h.title}</span>`).join(" ");
   return rows + `<div class="card" style="display:block"><strong>Trvale platné návyky (bez denního zápisu)</strong><div class="row" style="margin-top:8px">${mastered || '<span class="mut">Žádné</span>'}</div></div>`;
 }
 
@@ -126,14 +276,14 @@ function renderManage() {
     <button type="submit">Přidat</button>
   </form>`;
 
-  const list = state.habits.map(h => `
+  const list = state.habits.filter(h => !h.deleted_at).map(h => `
     <div class="card">
       <div><strong>${h.title}</strong> <span class="badge">${h.status}</span></div>
       <div class="row">
         <select onchange="setStatus('${h.id}',this.value)">
-          <option value="active" ${h.status==="active"?"selected":""}>Aktivní</option>
-          <option value="paused" ${h.status==="paused"?"selected":""}>Přerušeno</option>
-          <option value="mastered" ${h.status==="mastered"?"selected":""}>Trvale platný</option>
+          <option value="active" ${h.status === "active" ? "selected" : ""}>Aktivní</option>
+          <option value="paused" ${h.status === "paused" ? "selected" : ""}>Přerušeno</option>
+          <option value="mastered" ${h.status === "mastered" ? "selected" : ""}>Trvale platný</option>
         </select>
       </div>
     </div>`).join("");
@@ -145,19 +295,33 @@ window.toggleTarget = () => {
   document.getElementById("nTarget").style.display = isNum ? "inline-block" : "none";
   document.getElementById("nUnit").style.display = isNum ? "inline-block" : "none";
 };
-window.addHabit = (e) => {
+
+window.addHabit = async (e) => {
   e.preventDefault();
   const title = document.getElementById("nTitle").value.trim();
   const type = document.getElementById("nType").value;
   const target = Number(document.getElementById("nTarget").value) || 1;
   const unit = document.getElementById("nUnit").value.trim();
   if (!title) return;
-  state.habits.push({ id: "h_" + Date.now(), title, type, target, unit, status: "active" });
-  save(); render();
+  const habit = { id: "h_" + Date.now(), title, type, target, unit, status: "active", updated_at: nowISO(), deleted_at: null };
+  state.habits.push(habit);
+  saveLocal();
+  render();
+  if (sessionUser && sb) {
+    await sb.from("habits").upsert({ ...habit, user_id: sessionUser.id }, { onConflict: "user_id,id" });
+  }
 };
-window.setStatus = (id, status) => {
+
+window.setStatus = async (id, status) => {
   const h = state.habits.find(x => x.id === id);
-  if (h) { h.status = status; save(); render(); }
+  if (!h) return;
+  h.status = status;
+  h.updated_at = nowISO();
+  saveLocal();
+  render();
+  if (sessionUser && sb) {
+    await sb.from("habits").upsert({ ...h, user_id: sessionUser.id }, { onConflict: "user_id,id" });
+  }
 };
 
 function render() {
@@ -172,6 +336,46 @@ document.querySelectorAll(".tab").forEach(b => b.onclick = () => { activeTab = b
 document.getElementById("prevDay").onclick = () => { currentDate = shiftDate(currentDate, -1); render(); };
 document.getElementById("nextDay").onclick = () => { currentDate = shiftDate(currentDate, 1); render(); };
 document.getElementById("datePicker").onchange = (e) => { if (e.target.value) { currentDate = e.target.value; render(); } };
+
+document.getElementById("btnSignIn").onclick = async () => {
+  if (!sb) return;
+  const email = document.getElementById("emailInput").value.trim();
+  const password = document.getElementById("passInput").value;
+  const { error } = await sb.auth.signInWithPassword({ email, password });
+  if (error) setStatus("Chyba přihlášení: " + error.message);
+};
+
+document.getElementById("btnSignUp").onclick = async () => {
+  if (!sb) return;
+  const email = document.getElementById("emailInput").value.trim();
+  const password = document.getElementById("passInput").value;
+  const { error } = await sb.auth.signUp({ email, password });
+  if (error) setStatus("Chyba registrace: " + error.message);
+  else setStatus("Registrace odeslána (zkontrolujte e-mail nebo se přihlaste).");
+};
+
+document.getElementById("btnSignOut").onclick = async () => {
+  if (!sb) return;
+  await sb.auth.signOut();
+};
+
+document.getElementById("btnSync").onclick = syncWithCloud;
+
+if (sb) {
+  const { data } = await sb.auth.getSession();
+  sessionUser = data.session?.user || null;
+  updateAuthUI();
+  if (sessionUser) await syncWithCloud();
+
+  sb.auth.onAuthStateChange(async (_event, session) => {
+    sessionUser = session?.user || null;
+    updateAuthUI();
+    if (sessionUser) await syncWithCloud();
+  });
+} else {
+  updateAuthUI();
+}
+
 render();
 </script>
 </body>
