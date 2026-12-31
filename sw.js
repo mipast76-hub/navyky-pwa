@@ -1,4 +1,4 @@
-const CACHE = "navyky-v4";
+const CACHE = "navyky-v5";
 const ASSETS = ["./", "./index.html", "./manifest.json"];
 
 self.addEventListener("install", (e) => {

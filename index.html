@@ -104,6 +104,7 @@ let sessionUser = null;
 let syncing = false;
 let editingId = null;
 let openInfoIds = new Set();
+let lastPushError = "";
 
 const saveLocal = () => localStorage.setItem(KEY, JSON.stringify(state));
 
@@ -132,7 +133,8 @@ function showDefaultStatus() {
     const p = pendingCount();
     const syncPart = state.lastSyncAt ? ` · Sync: ${new Date(state.lastSyncAt).toLocaleTimeString("cs-CZ")}` : "";
     const pendingPart = p > 0 ? ` · Čeká offline: ${p}` : "";
-    setStatus(`Přihlášen: ${sessionUser.email}${syncPart}${pendingPart}`, p > 0);
+    const errPart = lastPushError ? ` · Chyba: ${lastPushError}` : "";
+    setStatus(`Přihlášen: ${sessionUser.email}${syncPart}${pendingPart}${errPart}`, p > 0 || Boolean(lastPushError));
   } else {
     setStatus("Režim: pouze lokálně (přihlaste se pro sync)");
   }
@@ -154,12 +156,36 @@ function escapeHtml(str) {
     .replace(/"/g, "&quot;");
 }
 
+async function ensureActiveSessionUser() {
+  if (!sb) return null;
+  if (sessionUser) return sessionUser;
+  const { data, error } = await sb.auth.getSession();
+  if (!error && data?.session?.user) {
+    sessionUser = data.session.user;
+    updateAuthUI();
+    return sessionUser;
+  }
+  return null;
+}
+
 // Okamžité odeslání jednotlivého návyku (pokud selže, zůstane v pendingHabits)
 async function pushHabitNow(habit) {
-  if (!sb || !sessionUser) return false;
+  if (!sb) {
+    setStatus("Chybí konfigurace Supabase", true);
+    return false;
+  }
+  const user = await ensureActiveSessionUser();
+  if (!user) {
+    state.pendingHabits[habit.id] = true;
+    lastPushError = "nejste přihlášen";
+    saveLocal();
+    setStatus("Nejste přihlášen – změna uložena jen lokálně", true);
+    return false;
+  }
+
   const payload = {
     id: habit.id,
-    user_id: sessionUser.id,
+    user_id: user.id,
     title: habit.title,
     type: habit.type,
     target: Number(habit.target) || 1,
@@ -170,55 +196,75 @@ async function pushHabitNow(habit) {
     note: habit.note || "",
     deleted_at: habit.deleted_at || null
   };
+
   try {
     const { data, error } = await sb
       .from("habits")
       .upsert(payload, { onConflict: "user_id,id" })
-      .select("updated_at")
-      .single();
+      .select("updated_at");
     if (error) throw error;
-    if (data?.updated_at) habit.updated_at = data.updated_at;
+
+    const updatedAt = data?.[0]?.updated_at;
+    if (updatedAt) habit.updated_at = updatedAt;
     delete state.pendingHabits[habit.id];
+    lastPushError = "";
     saveLocal();
     showDefaultStatus();
     return true;
   } catch (err) {
     state.pendingHabits[habit.id] = true;
+    lastPushError = err?.message || String(err);
     saveLocal();
-    setStatus(`Uloženo jen lokálně (chyba odeslání: ${err.message})`, true);
+    setStatus(`Uloženo jen lokálně (${lastPushError})`, true);
     return false;
   }
 }
 
 // Okamžité odeslání jednotlivého denního záznamu (pokud selže, zůstane v pendingLogs)
 async function pushLogNow(d, id, num) {
-  if (!sb || !sessionUser) return false;
+  if (!sb) {
+    setStatus("Chybí konfigurace Supabase", true);
+    return false;
+  }
+  const user = await ensureActiveSessionUser();
   const pKey = `${d}|${id}`;
+  if (!user) {
+    state.pendingLogs[pKey] = true;
+    lastPushError = "nejste přihlášen";
+    saveLocal();
+    setStatus("Nejste přihlášen – záznam uložen jen lokálně", true);
+    return false;
+  }
+
   const payload = {
-    user_id: sessionUser.id,
+    user_id: user.id,
     habit_id: id,
     log_date: d,
     value: num,
     deleted_at: null
   };
+
   try {
     const { data, error } = await sb
       .from("habit_logs")
       .upsert(payload, { onConflict: "user_id,habit_id,log_date" })
-      .select("updated_at")
-      .single();
+      .select("updated_at");
     if (error) throw error;
-    if (data?.updated_at && state.logs[d]?.[id]) {
-      state.logs[d][id].updated_at = data.updated_at;
+
+    const updatedAt = data?.[0]?.updated_at;
+    if (updatedAt && state.logs[d]?.[id]) {
+      state.logs[d][id].updated_at = updatedAt;
     }
     delete state.pendingLogs[pKey];
+    lastPushError = "";
     saveLocal();
     showDefaultStatus();
     return true;
   } catch (err) {
     state.pendingLogs[pKey] = true;
+    lastPushError = err?.message || String(err);
     saveLocal();
-    setStatus(`Uloženo jen lokálně (chyba odeslání: ${err.message})`, true);
+    setStatus(`Uloženo jen lokálně (${lastPushError})`, true);
     return false;
   }
 }
@@ -243,7 +289,9 @@ async function flushPending() {
 
 // Čistý PULL ze Supabase (nepřepisuje server starými lokálními daty!)
 async function pullFromCloud() {
-  if (!sb || !sessionUser || syncing) return;
+  if (!sb || syncing) return;
+  const user = await ensureActiveSessionUser();
+  if (!user) return;
   syncing = true;
   setStatus("Stahuji aktuální data…");
   try {
@@ -254,17 +302,16 @@ async function pullFromCloud() {
     const { data: remoteHabits, error: hErr } = await sb
       .from("habits")
       .select("*")
-      .eq("user_id", sessionUser.id);
+      .eq("user_id", user.id);
     if (hErr) throw hErr;
 
     // 3. Stáhni kompletní stav denních záznamů ze serveru
     const { data: remoteLogs, error: lErr } = await sb
       .from("habit_logs")
       .select("*")
-      .eq("user_id", sessionUser.id);
+      .eq("user_id", user.id);
     if (lErr) throw lErr;
 
-    // Lokální stav návyků nahradíme serverovým (pokud není v offline frontě)
     const pendingH = new Map(
       Object.keys(state.pendingHabits)
         .map(id => state.habits.find(h => h.id === id))
@@ -289,14 +336,12 @@ async function pullFromCloud() {
       };
     });
 
-    // Doplň nově přidané offline návyky, které ještě na serveru nejsou
     const remoteIds = new Set(nextHabits.map(h => h.id));
     for (const [id, h] of pendingH.entries()) {
       if (!remoteIds.has(id)) nextHabits.push(h);
     }
     state.habits = nextHabits;
 
-    // Lokální logy nahradíme serverovými (kromě těch v pendingLogs)
     const nextLogs = {};
     for (const rl of remoteLogs || []) {
       if (rl.deleted_at) continue;
@@ -316,6 +361,7 @@ async function pullFromCloud() {
     state.logs = nextLogs;
 
     state.lastSyncAt = nowISO();
+    lastPushError = "";
     saveLocal();
     render();
     showDefaultStatus();
@@ -572,7 +618,6 @@ document.getElementById("btnSignOut").onclick = async () => {
 
 document.getElementById("btnSync").onclick = pullFromCloud;
 
-// Automatické stažení aktuálních dat při návratu do okna / obnovení internetu
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && sessionUser && sb) {
     pullFromCloud();
