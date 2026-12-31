@@ -19,6 +19,7 @@
     .card { background:var(--card); border:1px solid var(--bdr); border-radius:12px; padding:12px 14px; margin-bottom:10px; display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; }
     .card-col { display:block; }
     .mut { color:var(--mut); font-size:0.9rem; }
+    .warn { color:#fbbf24; font-size:0.88rem; }
     .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
     input, select, textarea { background:var(--bg); color:var(--txt); border:1px solid var(--bdr); border-radius:8px; padding:8px; font-family:inherit; }
     textarea { width:100%; box-sizing:border-box; min-height:60px; resize:vertical; }
@@ -75,7 +76,7 @@ if ("serviceWorker" in navigator) {
   window.addEventListener("load", () => navigator.serviceWorker?.register("sw.js"));
 }
 
-const KEY = "habits_pwa_v2";
+const KEY = "habits_pwa_v3";
 const todayISO = () => new Date().toISOString().slice(0, 10);
 const nowISO = () => new Date().toISOString();
 
@@ -87,17 +88,15 @@ const seed = {
     { id: "h4", title: "Záloha hesel", type: "boolean", target: 1, unit: "", status: "mastered", freq_type: "x_per_month", freq_value: 1, note: "", updated_at: nowISO(), deleted_at: null }
   ],
   logs: {},
+  pendingHabits: {}, // lokálně změněné návyky čekající na odeslání (offline fronta)
+  pendingLogs: {},   // klíč: "YYYY-MM-DD|habitId"
   lastSyncAt: null
 };
 
 let state = JSON.parse(localStorage.getItem(KEY) || "null") || seed;
-// Migrace starších lokálních záznamů
-state.habits = (state.habits || []).map(h => ({
-  freq_type: "daily",
-  freq_value: 1,
-  note: "",
-  ...h
-}));
+state.habits = (state.habits || []).map(h => ({ freq_type: "daily", freq_value: 1, note: "", ...h }));
+state.pendingHabits = state.pendingHabits || {};
+state.pendingLogs = state.pendingLogs || {};
 
 let currentDate = todayISO();
 let activeTab = "today";
@@ -116,6 +115,29 @@ const getLogEntry = (d, id) => {
 
 const getVal = (d, id) => Number(getLogEntry(d, id).value) || 0;
 
+function pendingCount() {
+  return Object.keys(state.pendingHabits).length + Object.keys(state.pendingLogs).length;
+}
+
+function setStatus(text, isWarn = false) {
+  const el = document.getElementById("authStatus");
+  el.textContent = text;
+  el.className = isWarn ? "warn" : "mut";
+}
+
+function showDefaultStatus() {
+  if (!sb) {
+    setStatus("Doplňte SUPABASE_URL a SUPABASE_ANON_KEY v kódu", true);
+  } else if (sessionUser) {
+    const p = pendingCount();
+    const syncPart = state.lastSyncAt ? ` · Sync: ${new Date(state.lastSyncAt).toLocaleTimeString("cs-CZ")}` : "";
+    const pendingPart = p > 0 ? ` · Čeká offline: ${p}` : "";
+    setStatus(`Přihlášen: ${sessionUser.email}${syncPart}${pendingPart}`, p > 0);
+  } else {
+    setStatus("Režim: pouze lokálně (přihlaste se pro sync)");
+  }
+}
+
 function freqLabel(h) {
   const v = Number(h.freq_value) || 1;
   if (h.freq_type === "every_x_days") return `každých ${v} dní`;
@@ -132,6 +154,178 @@ function escapeHtml(str) {
     .replace(/"/g, "&quot;");
 }
 
+// Okamžité odeslání jednotlivého návyku (pokud selže, zůstane v pendingHabits)
+async function pushHabitNow(habit) {
+  if (!sb || !sessionUser) return false;
+  const payload = {
+    id: habit.id,
+    user_id: sessionUser.id,
+    title: habit.title,
+    type: habit.type,
+    target: Number(habit.target) || 1,
+    unit: habit.unit || "",
+    status: habit.status || "active",
+    freq_type: habit.freq_type || "daily",
+    freq_value: Number(habit.freq_value) || 1,
+    note: habit.note || "",
+    deleted_at: habit.deleted_at || null
+  };
+  try {
+    const { data, error } = await sb
+      .from("habits")
+      .upsert(payload, { onConflict: "user_id,id" })
+      .select("updated_at")
+      .single();
+    if (error) throw error;
+    if (data?.updated_at) habit.updated_at = data.updated_at;
+    delete state.pendingHabits[habit.id];
+    saveLocal();
+    showDefaultStatus();
+    return true;
+  } catch (err) {
+    state.pendingHabits[habit.id] = true;
+    saveLocal();
+    setStatus(`Uloženo jen lokálně (chyba odeslání: ${err.message})`, true);
+    return false;
+  }
+}
+
+// Okamžité odeslání jednotlivého denního záznamu (pokud selže, zůstane v pendingLogs)
+async function pushLogNow(d, id, num) {
+  if (!sb || !sessionUser) return false;
+  const pKey = `${d}|${id}`;
+  const payload = {
+    user_id: sessionUser.id,
+    habit_id: id,
+    log_date: d,
+    value: num,
+    deleted_at: null
+  };
+  try {
+    const { data, error } = await sb
+      .from("habit_logs")
+      .upsert(payload, { onConflict: "user_id,habit_id,log_date" })
+      .select("updated_at")
+      .single();
+    if (error) throw error;
+    if (data?.updated_at && state.logs[d]?.[id]) {
+      state.logs[d][id].updated_at = data.updated_at;
+    }
+    delete state.pendingLogs[pKey];
+    saveLocal();
+    showDefaultStatus();
+    return true;
+  } catch (err) {
+    state.pendingLogs[pKey] = true;
+    saveLocal();
+    setStatus(`Uloženo jen lokálně (chyba odeslání: ${err.message})`, true);
+    return false;
+  }
+}
+
+// Odeslání pouze neodeslaných offline změn z fronty
+async function flushPending() {
+  if (!sb || !sessionUser) return;
+  const habitIds = Object.keys(state.pendingHabits);
+  for (const id of habitIds) {
+    const h = state.habits.find(x => x.id === id);
+    if (h) await pushHabitNow(h);
+    else delete state.pendingHabits[id];
+  }
+  const logKeys = Object.keys(state.pendingLogs);
+  for (const pKey of logKeys) {
+    const [d, id] = pKey.split("|");
+    const val = getVal(d, id);
+    await pushLogNow(d, id, val);
+  }
+  saveLocal();
+}
+
+// Čistý PULL ze Supabase (nepřepisuje server starými lokálními daty!)
+async function pullFromCloud() {
+  if (!sb || !sessionUser || syncing) return;
+  syncing = true;
+  setStatus("Stahuji aktuální data…");
+  try {
+    // 1. Nejdřív odešli případné čekající offline změny
+    await flushPending();
+
+    // 2. Stáhni kompletní stav návyků ze serveru
+    const { data: remoteHabits, error: hErr } = await sb
+      .from("habits")
+      .select("*")
+      .eq("user_id", sessionUser.id);
+    if (hErr) throw hErr;
+
+    // 3. Stáhni kompletní stav denních záznamů ze serveru
+    const { data: remoteLogs, error: lErr } = await sb
+      .from("habit_logs")
+      .select("*")
+      .eq("user_id", sessionUser.id);
+    if (lErr) throw lErr;
+
+    // Lokální stav návyků nahradíme serverovým (pokud není v offline frontě)
+    const pendingH = new Map(
+      Object.keys(state.pendingHabits)
+        .map(id => state.habits.find(h => h.id === id))
+        .filter(Boolean)
+        .map(h => [h.id, h])
+    );
+
+    const nextHabits = (remoteHabits || []).map(rh => {
+      if (pendingH.has(rh.id)) return pendingH.get(rh.id);
+      return {
+        id: rh.id,
+        title: rh.title,
+        type: rh.type,
+        target: Number(rh.target),
+        unit: rh.unit || "",
+        status: rh.status,
+        freq_type: rh.freq_type || "daily",
+        freq_value: Number(rh.freq_value) || 1,
+        note: rh.note || "",
+        updated_at: rh.updated_at,
+        deleted_at: rh.deleted_at
+      };
+    });
+
+    // Doplň nově přidané offline návyky, které ještě na serveru nejsou
+    const remoteIds = new Set(nextHabits.map(h => h.id));
+    for (const [id, h] of pendingH.entries()) {
+      if (!remoteIds.has(id)) nextHabits.push(h);
+    }
+    state.habits = nextHabits;
+
+    // Lokální logy nahradíme serverovými (kromě těch v pendingLogs)
+    const nextLogs = {};
+    for (const rl of remoteLogs || []) {
+      if (rl.deleted_at) continue;
+      nextLogs[rl.log_date] = nextLogs[rl.log_date] || {};
+      nextLogs[rl.log_date][rl.habit_id] = {
+        value: Number(rl.value) || 0,
+        updated_at: rl.updated_at
+      };
+    }
+    for (const pKey of Object.keys(state.pendingLogs)) {
+      const [d, id] = pKey.split("|");
+      if (state.logs[d]?.[id] != null) {
+        nextLogs[d] = nextLogs[d] || {};
+        nextLogs[d][id] = state.logs[d][id];
+      }
+    }
+    state.logs = nextLogs;
+
+    state.lastSyncAt = nowISO();
+    saveLocal();
+    render();
+    showDefaultStatus();
+  } catch (err) {
+    setStatus(`Chyba syncu: ${err.message}`, true);
+  } finally {
+    syncing = false;
+  }
+}
+
 window.toggleInfo = (id) => {
   if (openInfoIds.has(id)) openInfoIds.delete(id);
   else openInfoIds.add(id);
@@ -143,18 +337,10 @@ window.setVal = async (d, id, v) => {
   const ts = nowISO();
   state.logs[d] = state.logs[d] || {};
   state.logs[d][id] = { value: num, updated_at: ts };
+  state.pendingLogs[`${d}|${id}`] = true;
   saveLocal();
   render();
-  if (sessionUser && sb) {
-    await sb.from("habit_logs").upsert({
-      user_id: sessionUser.id,
-      habit_id: id,
-      log_date: d,
-      value: num,
-      updated_at: ts,
-      deleted_at: null
-    }, { onConflict: "user_id,habit_id,log_date" });
-  }
+  await pushLogNow(d, id, num);
 };
 
 const shiftDate = (iso, delta) => {
@@ -162,101 +348,6 @@ const shiftDate = (iso, delta) => {
   dt.setDate(dt.getDate() + delta);
   return dt.toISOString().slice(0, 10);
 };
-
-async function syncWithCloud() {
-  if (!sb || !sessionUser || syncing) return;
-  syncing = true;
-  setStatus("Synchronizuji…");
-  try {
-    const habitRows = state.habits.map(h => ({
-      id: h.id,
-      user_id: sessionUser.id,
-      title: h.title,
-      type: h.type,
-      target: Number(h.target) || 1,
-      unit: h.unit || "",
-      status: h.status || "active",
-      freq_type: h.freq_type || "daily",
-      freq_value: Number(h.freq_value) || 1,
-      note: h.note || "",
-      updated_at: h.updated_at || nowISO(),
-      deleted_at: h.deleted_at || null
-    }));
-    if (habitRows.length) {
-      const { error } = await sb.from("habits").upsert(habitRows, { onConflict: "user_id,id" });
-      if (error) throw error;
-    }
-
-    const logRows = [];
-    for (const [d, byHabit] of Object.entries(state.logs || {})) {
-      for (const [habitId, entry] of Object.entries(byHabit || {})) {
-        const e = typeof entry === "number" ? { value: entry, updated_at: nowISO() } : entry;
-        logRows.push({
-          user_id: sessionUser.id,
-          habit_id: habitId,
-          log_date: d,
-          value: Number(e.value) || 0,
-          updated_at: e.updated_at || nowISO(),
-          deleted_at: null
-        });
-      }
-    }
-    if (logRows.length) {
-      const { error } = await sb.from("habit_logs").upsert(logRows, { onConflict: "user_id,habit_id,log_date" });
-      if (error) throw error;
-    }
-
-    const { data: remoteHabits, error: hErr } = await sb.from("habits").select("*").eq("user_id", sessionUser.id);
-    if (hErr) throw hErr;
-
-    const mapHabits = new Map(state.habits.map(h => [h.id, h]));
-    for (const rh of remoteHabits || []) {
-      const local = mapHabits.get(rh.id);
-      if (!local || new Date(rh.updated_at) >= new Date(local.updated_at || 0)) {
-        mapHabits.set(rh.id, {
-          id: rh.id,
-          title: rh.title,
-          type: rh.type,
-          target: Number(rh.target),
-          unit: rh.unit || "",
-          status: rh.status,
-          freq_type: rh.freq_type || "daily",
-          freq_value: Number(rh.freq_value) || 1,
-          note: rh.note || "",
-          updated_at: rh.updated_at,
-          deleted_at: rh.deleted_at
-        });
-      }
-    }
-    state.habits = Array.from(mapHabits.values());
-
-    const { data: remoteLogs, error: lErr } = await sb.from("habit_logs").select("*").eq("user_id", sessionUser.id);
-    if (lErr) throw lErr;
-
-    for (const rl of remoteLogs || []) {
-      if (rl.deleted_at) continue;
-      const d = rl.log_date;
-      state.logs[d] = state.logs[d] || {};
-      const local = getLogEntry(d, rl.habit_id);
-      if (new Date(rl.updated_at) >= new Date(local.updated_at || 0)) {
-        state.logs[d][rl.habit_id] = { value: Number(rl.value) || 0, updated_at: rl.updated_at };
-      }
-    }
-
-    state.lastSyncAt = nowISO();
-    saveLocal();
-    render();
-    setStatus(`Přihlášen: ${sessionUser.email} · Sync: ${new Date(state.lastSyncAt).toLocaleTimeString("cs-CZ")}`);
-  } catch (err) {
-    setStatus(`Chyba syncu: ${err.message}`);
-  } finally {
-    syncing = false;
-  }
-}
-
-function setStatus(text) {
-  document.getElementById("authStatus").textContent = text;
-}
 
 function updateAuthUI() {
   const loggedIn = Boolean(sessionUser);
@@ -266,13 +357,7 @@ function updateAuthUI() {
   document.getElementById("btnSignUp").style.display = loggedIn ? "none" : "inline-block";
   document.getElementById("btnSync").style.display = loggedIn ? "inline-block" : "none";
   document.getElementById("btnSignOut").style.display = loggedIn ? "inline-block" : "none";
-  if (!sb) {
-    setStatus("Doplňte SUPABASE_URL a SUPABASE_ANON_KEY v kódu");
-  } else if (loggedIn) {
-    setStatus(`Přihlášen: ${sessionUser.email}${state.lastSyncAt ? " · Sync: " + new Date(state.lastSyncAt).toLocaleTimeString("cs-CZ") : ""}`);
-  } else {
-    setStatus("Režim: pouze lokálně (přihlaste se pro sync)");
-  }
+  showDefaultStatus();
 }
 
 function renderToday() {
@@ -419,11 +504,10 @@ window.saveHabit = async (e) => {
     state.habits.push(habit);
   }
 
+  state.pendingHabits[habit.id] = true;
   saveLocal();
   render();
-  if (sessionUser && sb) {
-    await sb.from("habits").upsert({ ...habit, user_id: sessionUser.id }, { onConflict: "user_id,id" });
-  }
+  await pushHabitNow(habit);
 };
 
 window.deleteHabit = async (id) => {
@@ -434,11 +518,10 @@ window.deleteHabit = async (id) => {
   h.updated_at = nowISO();
   if (editingId === id) editingId = null;
   openInfoIds.delete(id);
+  state.pendingHabits[h.id] = true;
   saveLocal();
   render();
-  if (sessionUser && sb) {
-    await sb.from("habits").upsert({ ...h, user_id: sessionUser.id }, { onConflict: "user_id,id" });
-  }
+  await pushHabitNow(h);
 };
 
 window.setStatus = async (id, status) => {
@@ -446,11 +529,10 @@ window.setStatus = async (id, status) => {
   if (!h) return;
   h.status = status;
   h.updated_at = nowISO();
+  state.pendingHabits[h.id] = true;
   saveLocal();
   render();
-  if (sessionUser && sb) {
-    await sb.from("habits").upsert({ ...h, user_id: sessionUser.id }, { onConflict: "user_id,id" });
-  }
+  await pushHabitNow(h);
 };
 
 function render() {
@@ -471,7 +553,7 @@ document.getElementById("btnSignIn").onclick = async () => {
   const email = document.getElementById("emailInput").value.trim();
   const password = document.getElementById("passInput").value;
   const { error } = await sb.auth.signInWithPassword({ email, password });
-  if (error) setStatus("Chyba přihlášení: " + error.message);
+  if (error) setStatus("Chyba přihlášení: " + error.message, true);
 };
 
 document.getElementById("btnSignUp").onclick = async () => {
@@ -479,7 +561,7 @@ document.getElementById("btnSignUp").onclick = async () => {
   const email = document.getElementById("emailInput").value.trim();
   const password = document.getElementById("passInput").value;
   const { error } = await sb.auth.signUp({ email, password });
-  if (error) setStatus("Chyba registrace: " + error.message);
+  if (error) setStatus("Chyba registrace: " + error.message, true);
   else setStatus("Registrace odeslána (zkontrolujte e-mail nebo se přihlaste).");
 };
 
@@ -488,18 +570,28 @@ document.getElementById("btnSignOut").onclick = async () => {
   await sb.auth.signOut();
 };
 
-document.getElementById("btnSync").onclick = syncWithCloud;
+document.getElementById("btnSync").onclick = pullFromCloud;
+
+// Automatické stažení aktuálních dat při návratu do okna / obnovení internetu
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && sessionUser && sb) {
+    pullFromCloud();
+  }
+});
+window.addEventListener("online", () => {
+  if (sessionUser && sb) pullFromCloud();
+});
 
 if (sb) {
   const { data } = await sb.auth.getSession();
   sessionUser = data.session?.user || null;
   updateAuthUI();
-  if (sessionUser) await syncWithCloud();
+  if (sessionUser) await pullFromCloud();
 
   sb.auth.onAuthStateChange(async (_event, session) => {
     sessionUser = session?.user || null;
     updateAuthUI();
-    if (sessionUser) await syncWithCloud();
+    if (sessionUser) await pullFromCloud();
   });
 } else {
   updateAuthUI();
