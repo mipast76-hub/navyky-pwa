@@ -7,19 +7,25 @@
   <link rel="manifest" href="manifest.json" />
   <title>Návyky – PWA + Supabase</title>
   <style>
-    :root { --bg:#0f172a; --card:#1e293b; --txt:#f8fafc; --mut:#94a3b8; --acc:#22c55e; --warn:#f59e0b; --bdr:#334155; }
+    :root { --bg:#0f172a; --card:#1e293b; --txt:#f8fafc; --mut:#94a3b8; --acc:#22c55e; --warn:#f59e0b; --err:#ef4444; --bdr:#334155; }
     body { margin:0; font-family:system-ui,sans-serif; background:var(--bg); color:var(--txt); }
-    .wrap { max-width:720px; margin:0 auto; padding:16px; }
+    .wrap { max-width:740px; margin:0 auto; padding:16px; }
     header { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; }
     .tabs { display:flex; gap:8px; margin:14px 0; }
     button { background:var(--card); color:var(--txt); border:1px solid var(--bdr); border-radius:8px; padding:8px 12px; cursor:pointer; }
     button.active { background:var(--acc); color:#052e16; border-color:var(--acc); font-weight:600; }
+    button.danger { border-color:var(--err); color:#fecaca; }
+    button.sm { padding:5px 9px; font-size:0.82rem; }
     .card { background:var(--card); border:1px solid var(--bdr); border-radius:12px; padding:12px 14px; margin-bottom:10px; display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; }
+    .card-col { display:block; }
     .mut { color:var(--mut); font-size:0.9rem; }
     .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
-    input, select { background:var(--bg); color:var(--txt); border:1px solid var(--bdr); border-radius:8px; padding:8px; }
+    input, select, textarea { background:var(--bg); color:var(--txt); border:1px solid var(--bdr); border-radius:8px; padding:8px; font-family:inherit; }
+    textarea { width:100%; box-sizing:border-box; min-height:60px; resize:vertical; }
     .badge { font-size:0.75rem; padding:2px 8px; border-radius:999px; background:#0f172a; border:1px solid var(--bdr); color:var(--mut); }
     .done { border-color:var(--acc); }
+    .info-box { width:100%; margin-top:8px; padding:8px 10px; background:#0f172a; border:1px solid var(--bdr); border-radius:8px; font-size:0.9rem; color:#e2e8f0; white-space:pre-wrap; }
+    .form-grid { display:grid; gap:8px; width:100%; }
   </style>
 </head>
 <body>
@@ -61,8 +67,8 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 
 // Doplňte své hodnoty ze Supabase -> Project Settings -> API
-const SUPABASE_URL = "https://cmxrcpupekogbhzirrsb.supabase.co";
-const SUPABASE_ANON_KEY = "sb_publishable_oXQLmTDKoAdZx8gidh2JVg_K150UPAg";
+const SUPABASE_URL = "https://TVUJ-PROJEKT.supabase.co";
+const SUPABASE_ANON_KEY = "TVUJ_ANON_KEY";
 const sb = (SUPABASE_URL.includes("TVUJ-PROJEKT")) ? null : createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
 if ("serviceWorker" in navigator) {
@@ -75,20 +81,30 @@ const nowISO = () => new Date().toISOString();
 
 const seed = {
   habits: [
-    { id: "h1", title: "Čtení knihy", type: "number", target: 20, unit: "stran", status: "active", updated_at: nowISO(), deleted_at: null },
-    { id: "h2", title: "Chůze / kroky", type: "number", target: 8000, unit: "kroků", status: "active", updated_at: nowISO(), deleted_at: null },
-    { id: "h3", title: "Protažení", type: "boolean", target: 1, unit: "", status: "active", updated_at: nowISO(), deleted_at: null },
-    { id: "h4", title: "Záloha hesel", type: "boolean", target: 1, unit: "", status: "mastered", updated_at: nowISO(), deleted_at: null }
+    { id: "h1", title: "Čtení knihy", type: "number", target: 20, unit: "stran", status: "active", freq_type: "daily", freq_value: 1, note: "Ideálně večer bez mobilu.", updated_at: nowISO(), deleted_at: null },
+    { id: "h2", title: "Chůze / kroky", type: "number", target: 8000, unit: "kroků", status: "active", freq_type: "daily", freq_value: 1, note: "", updated_at: nowISO(), deleted_at: null },
+    { id: "h3", title: "Protažení", type: "boolean", target: 1, unit: "", status: "active", freq_type: "x_per_week", freq_value: 3, note: "Záda a kyčle po sezení.", updated_at: nowISO(), deleted_at: null },
+    { id: "h4", title: "Záloha hesel", type: "boolean", target: 1, unit: "", status: "mastered", freq_type: "x_per_month", freq_value: 1, note: "", updated_at: nowISO(), deleted_at: null }
   ],
-  logs: {}, // logs[date][habitId] = { value: number, updated_at: string }
+  logs: {},
   lastSyncAt: null
 };
 
 let state = JSON.parse(localStorage.getItem(KEY) || "null") || seed;
+// Migrace starších lokálních záznamů
+state.habits = (state.habits || []).map(h => ({
+  freq_type: "daily",
+  freq_value: 1,
+  note: "",
+  ...h
+}));
+
 let currentDate = todayISO();
 let activeTab = "today";
 let sessionUser = null;
 let syncing = false;
+let editingId = null;
+let openInfoIds = new Set();
 
 const saveLocal = () => localStorage.setItem(KEY, JSON.stringify(state));
 
@@ -99,6 +115,28 @@ const getLogEntry = (d, id) => {
 };
 
 const getVal = (d, id) => Number(getLogEntry(d, id).value) || 0;
+
+function freqLabel(h) {
+  const v = Number(h.freq_value) || 1;
+  if (h.freq_type === "every_x_days") return `každých ${v} dní`;
+  if (h.freq_type === "x_per_week") return `${v}× týdně`;
+  if (h.freq_type === "x_per_month") return `${v}× za měsíc`;
+  return "každý den";
+}
+
+function escapeHtml(str) {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+window.toggleInfo = (id) => {
+  if (openInfoIds.has(id)) openInfoIds.delete(id);
+  else openInfoIds.add(id);
+  render();
+};
 
 window.setVal = async (d, id, v) => {
   const num = Math.max(0, Number(v) || 0);
@@ -130,7 +168,6 @@ async function syncWithCloud() {
   syncing = true;
   setStatus("Synchronizuji…");
   try {
-    // 1. Push lokální návyky
     const habitRows = state.habits.map(h => ({
       id: h.id,
       user_id: sessionUser.id,
@@ -139,6 +176,9 @@ async function syncWithCloud() {
       target: Number(h.target) || 1,
       unit: h.unit || "",
       status: h.status || "active",
+      freq_type: h.freq_type || "daily",
+      freq_value: Number(h.freq_value) || 1,
+      note: h.note || "",
       updated_at: h.updated_at || nowISO(),
       deleted_at: h.deleted_at || null
     }));
@@ -147,7 +187,6 @@ async function syncWithCloud() {
       if (error) throw error;
     }
 
-    // 2. Push lokální záznamy
     const logRows = [];
     for (const [d, byHabit] of Object.entries(state.logs || {})) {
       for (const [habitId, entry] of Object.entries(byHabit || {})) {
@@ -167,7 +206,6 @@ async function syncWithCloud() {
       if (error) throw error;
     }
 
-    // 3. Pull aktuální stav ze serveru (LWW podle updated_at)
     const { data: remoteHabits, error: hErr } = await sb.from("habits").select("*").eq("user_id", sessionUser.id);
     if (hErr) throw hErr;
 
@@ -182,6 +220,9 @@ async function syncWithCloud() {
           target: Number(rh.target),
           unit: rh.unit || "",
           status: rh.status,
+          freq_type: rh.freq_type || "daily",
+          freq_value: Number(rh.freq_value) || 1,
+          note: rh.note || "",
           updated_at: rh.updated_at,
           deleted_at: rh.deleted_at
         });
@@ -240,14 +281,23 @@ function renderToday() {
   return active.map(h => {
     const val = getVal(currentDate, h.id);
     const done = h.type === "boolean" ? val >= 1 : val >= h.target;
+    const hasNote = Boolean(h.note && h.note.trim());
+    const infoBtn = hasNote ? `<button class="sm" onclick="toggleInfo('${h.id}')">info</button>` : "";
+    const infoBox = (hasNote && openInfoIds.has(h.id)) ? `<div class="info-box">${escapeHtml(h.note)}</div>` : "";
     const ctrl = h.type === "boolean"
       ? `<button onclick="setVal('${currentDate}','${h.id}',${done ? 0 : 1})">${done ? "Splněno ✓" : "Označit"}</button>`
       : `<button onclick="setVal('${currentDate}','${h.id}',${val + Math.max(1, Math.round(h.target / 4))})">+krok</button>
          <input type="number" style="width:90px" value="${val}" onchange="setVal('${currentDate}','${h.id}',this.value)" />
-         <span class="mut">/ ${h.target} ${h.unit}</span>`;
+         <span class="mut">/ ${h.target} ${escapeHtml(h.unit)}</span>`;
     return `<div class="card ${done ? "done" : ""}">
-      <div><strong>${h.title}</strong> <span class="badge">${h.type === "boolean" ? "ANO/NE" : "Rozsah"}</span></div>
+      <div class="row">
+        <strong>${escapeHtml(h.title)}</strong>
+        <span class="badge">${h.type === "boolean" ? "ANO/NE" : "Rozsah"}</span>
+        <span class="badge">${escapeHtml(freqLabel(h))}</span>
+        ${infoBtn}
+      </div>
       <div class="row">${ctrl}</div>
+      ${infoBox}
     </div>`;
   }).join("");
 }
@@ -258,33 +308,68 @@ function renderStats() {
   const rows = active.map(h => {
     const hits = days.filter(d => h.type === "boolean" ? getVal(d, h.id) >= 1 : getVal(d, h.id) >= h.target).length;
     const pct = Math.round((hits / 7) * 100);
-    return `<div class="card"><div><strong>${h.title}</strong><div class="mut">Splněno ${hits}/7 dní</div></div><strong>${pct}%</strong></div>`;
+    return `<div class="card"><div><strong>${escapeHtml(h.title)}</strong> <span class="badge">${escapeHtml(freqLabel(h))}</span><div class="mut">Splněno ${hits}/7 dní</div></div><strong>${pct}%</strong></div>`;
   }).join("");
-  const mastered = state.habits.filter(h => !h.deleted_at && h.status === "mastered").map(h => `<span class="badge">${h.title}</span>`).join(" ");
-  return rows + `<div class="card" style="display:block"><strong>Trvale platné návyky (bez denního zápisu)</strong><div class="row" style="margin-top:8px">${mastered || '<span class="mut">Žádné</span>'}</div></div>`;
+  const mastered = state.habits.filter(h => !h.deleted_at && h.status === "mastered").map(h => `<span class="badge">${escapeHtml(h.title)}</span>`).join(" ");
+  return rows + `<div class="card card-col"><strong>Trvale platné návyky (bez denního zápisu)</strong><div class="row" style="margin-top:8px">${mastered || '<span class="mut">Žádné</span>'}</div></div>`;
 }
 
 function renderManage() {
-  const form = `<form class="card" onsubmit="addHabit(event)">
-    <input id="nTitle" placeholder="Název návyku" required />
-    <select id="nType" onchange="toggleTarget()">
-      <option value="boolean">ANO / NE</option>
-      <option value="number">Rozsah (číslo)</option>
-    </select>
-    <input id="nTarget" type="number" placeholder="Cíl" value="10" style="width:80px;display:none" />
-    <input id="nUnit" placeholder="Jednotka" style="width:90px;display:none" />
-    <button type="submit">Přidat</button>
+  const editing = editingId ? state.habits.find(x => x.id === editingId && !x.deleted_at) : null;
+  const fType = editing ? editing.type : "boolean";
+  const fFreqType = editing ? (editing.freq_type || "daily") : "daily";
+  const fFreqVal = editing ? (editing.freq_value || 1) : 1;
+
+  const form = `<form class="card card-col" onsubmit="saveHabit(event)">
+    <div style="margin-bottom:8px;"><strong>${editing ? "Upravit návyk" : "Přidat nový návyk"}</strong></div>
+    <div class="form-grid">
+      <div class="row">
+        <input id="nTitle" placeholder="Název návyku" required value="${editing ? escapeHtml(editing.title) : ""}" style="flex:1;min-width:180px;" />
+        <select id="nType" onchange="toggleTarget()">
+          <option value="boolean" ${fType === "boolean" ? "selected" : ""}>ANO / NE</option>
+          <option value="number" ${fType === "number" ? "selected" : ""}>Rozsah (číslo)</option>
+        </select>
+        <input id="nTarget" type="number" min="1" placeholder="Cíl" value="${editing ? editing.target : 10}" style="width:80px;display:${fType === "number" ? "inline-block" : "none"}" />
+        <input id="nUnit" placeholder="Jednotka" value="${editing ? escapeHtml(editing.unit) : ""}" style="width:90px;display:${fType === "number" ? "inline-block" : "none"}" />
+      </div>
+      <div class="row">
+        <label class="mut" for="nFreqType">Frekvence:</label>
+        <select id="nFreqType" onchange="toggleFreq()">
+          <option value="daily" ${fFreqType === "daily" ? "selected" : ""}>Každý den</option>
+          <option value="every_x_days" ${fFreqType === "every_x_days" ? "selected" : ""}>Každých X dní</option>
+          <option value="x_per_week" ${fFreqType === "x_per_week" ? "selected" : ""}>X krát týdně</option>
+          <option value="x_per_month" ${fFreqType === "x_per_month" ? "selected" : ""}>X krát za měsíc</option>
+        </select>
+        <input id="nFreqValue" type="number" min="1" value="${fFreqVal}" style="width:75px;display:${fFreqType === "daily" ? "none" : "inline-block"}" />
+      </div>
+      <div>
+        <textarea id="nNote" placeholder="Poznámka k návyku (v sekci Dnes se zobrazí pod tlačítkem info)">${editing ? escapeHtml(editing.note) : ""}</textarea>
+      </div>
+      <div class="row">
+        <button type="submit" class="active">${editing ? "Uložit změny" : "Přidat návyk"}</button>
+        ${editing ? `<button type="button" onclick="cancelEdit()">Zrušit úpravu</button>` : ""}
+      </div>
+    </div>
   </form>`;
 
   const list = state.habits.filter(h => !h.deleted_at).map(h => `
     <div class="card">
-      <div><strong>${h.title}</strong> <span class="badge">${h.status}</span></div>
+      <div>
+        <div class="row">
+          <strong>${escapeHtml(h.title)}</strong>
+          <span class="badge">${escapeHtml(freqLabel(h))}</span>
+          <span class="badge">${h.status}</span>
+        </div>
+        ${h.note ? `<div class="mut" style="margin-top:4px;">Poznámka: ${escapeHtml(h.note.slice(0, 80))}${h.note.length > 80 ? "…" : ""}</div>` : ""}
+      </div>
       <div class="row">
         <select onchange="setStatus('${h.id}',this.value)">
           <option value="active" ${h.status === "active" ? "selected" : ""}>Aktivní</option>
           <option value="paused" ${h.status === "paused" ? "selected" : ""}>Přerušeno</option>
           <option value="mastered" ${h.status === "mastered" ? "selected" : ""}>Trvale platný</option>
         </select>
+        <button class="sm" type="button" onclick="startEdit('${h.id}')">Upravit</button>
+        <button class="sm danger" type="button" onclick="deleteHabit('${h.id}')">Smazat</button>
       </div>
     </div>`).join("");
   return form + list;
@@ -296,19 +381,63 @@ window.toggleTarget = () => {
   document.getElementById("nUnit").style.display = isNum ? "inline-block" : "none";
 };
 
-window.addHabit = async (e) => {
+window.toggleFreq = () => {
+  const isDaily = document.getElementById("nFreqType").value === "daily";
+  document.getElementById("nFreqValue").style.display = isDaily ? "none" : "inline-block";
+};
+
+window.startEdit = (id) => {
+  editingId = id;
+  render();
+  window.scrollTo({ top: 0, behavior: "smooth" });
+};
+
+window.cancelEdit = () => {
+  editingId = null;
+  render();
+};
+
+window.saveHabit = async (e) => {
   e.preventDefault();
   const title = document.getElementById("nTitle").value.trim();
   const type = document.getElementById("nType").value;
-  const target = Number(document.getElementById("nTarget").value) || 1;
+  const target = Math.max(1, Number(document.getElementById("nTarget").value) || 1);
   const unit = document.getElementById("nUnit").value.trim();
+  const freq_type = document.getElementById("nFreqType").value;
+  const freq_value = freq_type === "daily" ? 1 : Math.max(1, Number(document.getElementById("nFreqValue").value) || 1);
+  const note = document.getElementById("nNote").value.trim();
   if (!title) return;
-  const habit = { id: "h_" + Date.now(), title, type, target, unit, status: "active", updated_at: nowISO(), deleted_at: null };
-  state.habits.push(habit);
+
+  let habit;
+  if (editingId) {
+    habit = state.habits.find(x => x.id === editingId);
+    if (!habit) return;
+    Object.assign(habit, { title, type, target, unit, freq_type, freq_value, note, updated_at: nowISO() });
+    editingId = null;
+  } else {
+    habit = { id: "h_" + Date.now(), title, type, target, unit, status: "active", freq_type, freq_value, note, updated_at: nowISO(), deleted_at: null };
+    state.habits.push(habit);
+  }
+
   saveLocal();
   render();
   if (sessionUser && sb) {
     await sb.from("habits").upsert({ ...habit, user_id: sessionUser.id }, { onConflict: "user_id,id" });
+  }
+};
+
+window.deleteHabit = async (id) => {
+  const h = state.habits.find(x => x.id === id);
+  if (!h) return;
+  if (!confirm(`Opravdu chcete zrušit návyk „${h.title}“?`)) return;
+  h.deleted_at = nowISO();
+  h.updated_at = nowISO();
+  if (editingId === id) editingId = null;
+  openInfoIds.delete(id);
+  saveLocal();
+  render();
+  if (sessionUser && sb) {
+    await sb.from("habits").upsert({ ...h, user_id: sessionUser.id }, { onConflict: "user_id,id" });
   }
 };
 
