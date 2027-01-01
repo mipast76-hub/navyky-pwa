@@ -76,25 +76,31 @@ if ("serviceWorker" in navigator) {
   window.addEventListener("load", () => navigator.serviceWorker?.register("sw.js"));
 }
 
-const KEY = "habits_pwa_v3";
+const KEY = "habits_pwa_v4";
 const todayISO = () => new Date().toISOString().slice(0, 10);
 const nowISO = () => new Date().toISOString();
 
 const seed = {
   habits: [
-    { id: "h1", title: "Čtení knihy", type: "number", target: 20, unit: "stran", status: "active", freq_type: "daily", freq_value: 1, note: "Ideálně večer bez mobilu.", updated_at: nowISO(), deleted_at: null },
-    { id: "h2", title: "Chůze / kroky", type: "number", target: 8000, unit: "kroků", status: "active", freq_type: "daily", freq_value: 1, note: "", updated_at: nowISO(), deleted_at: null },
-    { id: "h3", title: "Protažení", type: "boolean", target: 1, unit: "", status: "active", freq_type: "x_per_week", freq_value: 3, note: "Záda a kyčle po sezení.", updated_at: nowISO(), deleted_at: null },
-    { id: "h4", title: "Záloha hesel", type: "boolean", target: 1, unit: "", status: "mastered", freq_type: "x_per_month", freq_value: 1, note: "", updated_at: nowISO(), deleted_at: null }
+    { id: "h1", title: "Čtení knihy", type: "number", target: 20, unit: "stran", status: "active", freq_type: "daily", freq_value: 1, note: "Ideálně večer bez mobilu.", sort_order: 0, updated_at: nowISO(), deleted_at: null },
+    { id: "h2", title: "Chůze / kroky", type: "number", target: 8000, unit: "kroků", status: "active", freq_type: "daily", freq_value: 1, note: "", sort_order: 1, updated_at: nowISO(), deleted_at: null },
+    { id: "h3", title: "Protažení", type: "boolean", target: 1, unit: "", status: "active", freq_type: "x_per_week", freq_value: 3, note: "Záda a kyčle po sezení.", sort_order: 2, updated_at: nowISO(), deleted_at: null },
+    { id: "h4", title: "Záloha hesel", type: "boolean", target: 1, unit: "", status: "mastered", freq_type: "x_per_month", freq_value: 1, note: "", sort_order: 3, updated_at: nowISO(), deleted_at: null }
   ],
   logs: {},
-  pendingHabits: {}, // lokálně změněné návyky čekající na odeslání (offline fronta)
-  pendingLogs: {},   // klíč: "YYYY-MM-DD|habitId"
+  pendingHabits: {},
+  pendingLogs: {},
   lastSyncAt: null
 };
 
 let state = JSON.parse(localStorage.getItem(KEY) || "null") || seed;
-state.habits = (state.habits || []).map(h => ({ freq_type: "daily", freq_value: 1, note: "", ...h }));
+state.habits = (state.habits || []).map((h, idx) => ({
+  freq_type: "daily",
+  freq_value: 1,
+  note: "",
+  sort_order: typeof h.sort_order === "number" ? h.sort_order : idx,
+  ...h
+}));
 state.pendingHabits = state.pendingHabits || {};
 state.pendingLogs = state.pendingLogs || {};
 
@@ -105,16 +111,21 @@ let syncing = false;
 let editingId = null;
 let openInfoIds = new Set();
 let lastPushError = "";
+let supportsSortOrderColumn = true;
 
 const saveLocal = () => localStorage.setItem(KEY, JSON.stringify(state));
 
 const getLogEntry = (d, id) => {
   const raw = state.logs?.[d]?.[id];
-  if (raw == null) return { value: 0, updated_at: "1970-01-01T00:00:00.000Z" };
-  return typeof raw === "number" ? { value: raw, updated_at: nowISO() } : raw;
+  if (raw == null) return { value: null, updated_at: "1970-01-01T00:00:00.000Z" };
+  if (typeof raw === "number") return { value: raw, updated_at: nowISO() };
+  return { value: raw.value ?? null, updated_at: raw.updated_at || nowISO() };
 };
 
-const getVal = (d, id) => Number(getLogEntry(d, id).value) || 0;
+const getVal = (d, id) => {
+  const v = getLogEntry(d, id).value;
+  return v == null ? null : Number(v);
+};
 
 function pendingCount() {
   return Object.keys(state.pendingHabits).length + Object.keys(state.pendingLogs).length;
@@ -156,6 +167,21 @@ function escapeHtml(str) {
     .replace(/"/g, "&quot;");
 }
 
+function getOrderedHabits() {
+  return state.habits
+    .filter(h => !h.deleted_at)
+    .slice()
+    .sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0));
+}
+
+function normalizeSortOrders() {
+  const ordered = getOrderedHabits();
+  ordered.forEach((h, i) => {
+    h.sort_order = i;
+  });
+  return ordered;
+}
+
 async function ensureActiveSessionUser() {
   if (!sb) return null;
   if (sessionUser) return sessionUser;
@@ -168,7 +194,24 @@ async function ensureActiveSessionUser() {
   return null;
 }
 
-// Okamžité odeslání jednotlivého návyku (pokud selže, zůstane v pendingHabits)
+function buildHabitPayload(habit, userId, includeSortOrder) {
+  const payload = {
+    id: habit.id,
+    user_id: userId,
+    title: habit.title,
+    type: habit.type,
+    target: Number(habit.target) || 1,
+    unit: habit.unit || "",
+    status: habit.status || "active",
+    freq_type: habit.freq_type || "daily",
+    freq_value: Number(habit.freq_value) || 1,
+    note: habit.note || "",
+    deleted_at: habit.deleted_at || null
+  };
+  if (includeSortOrder) payload.sort_order = Number(habit.sort_order) || 0;
+  return payload;
+}
+
 async function pushHabitNow(habit) {
   if (!sb) {
     setStatus("Chybí konfigurace Supabase", true);
@@ -183,28 +226,23 @@ async function pushHabitNow(habit) {
     return false;
   }
 
-  const payload = {
-    id: habit.id,
-    user_id: user.id,
-    title: habit.title,
-    type: habit.type,
-    target: Number(habit.target) || 1,
-    unit: habit.unit || "",
-    status: habit.status || "active",
-    freq_type: habit.freq_type || "daily",
-    freq_value: Number(habit.freq_value) || 1,
-    note: habit.note || "",
-    deleted_at: habit.deleted_at || null
-  };
-
   try {
-    const { data, error } = await sb
+    let res = await sb
       .from("habits")
-      .upsert(payload, { onConflict: "user_id,id" })
+      .upsert(buildHabitPayload(habit, user.id, supportsSortOrderColumn), { onConflict: "user_id,id" })
       .select("updated_at");
-    if (error) throw error;
 
-    const updatedAt = data?.[0]?.updated_at;
+    if (res.error && supportsSortOrderColumn && /sort_order/i.test(res.error.message || "")) {
+      supportsSortOrderColumn = false;
+      res = await sb
+        .from("habits")
+        .upsert(buildHabitPayload(habit, user.id, false), { onConflict: "user_id,id" })
+        .select("updated_at");
+    }
+
+    if (res.error) throw res.error;
+
+    const updatedAt = res.data?.[0]?.updated_at;
     if (updatedAt) habit.updated_at = updatedAt;
     delete state.pendingHabits[habit.id];
     lastPushError = "";
@@ -220,7 +258,6 @@ async function pushHabitNow(habit) {
   }
 }
 
-// Okamžité odeslání jednotlivého denního záznamu (pokud selže, zůstane v pendingLogs)
 async function pushLogNow(d, id, num) {
   if (!sb) {
     setStatus("Chybí konfigurace Supabase", true);
@@ -240,7 +277,7 @@ async function pushLogNow(d, id, num) {
     user_id: user.id,
     habit_id: id,
     log_date: d,
-    value: num,
+    value: num == null ? 0 : num,
     deleted_at: null
   };
 
@@ -269,7 +306,6 @@ async function pushLogNow(d, id, num) {
   }
 }
 
-// Odeslání pouze neodeslaných offline změn z fronty
 async function flushPending() {
   if (!sb || !sessionUser) return;
   const habitIds = Object.keys(state.pendingHabits);
@@ -287,7 +323,6 @@ async function flushPending() {
   saveLocal();
 }
 
-// Čistý PULL ze Supabase (nepřepisuje server starými lokálními daty!)
 async function pullFromCloud() {
   if (!sb || syncing) return;
   const user = await ensureActiveSessionUser();
@@ -295,17 +330,14 @@ async function pullFromCloud() {
   syncing = true;
   setStatus("Stahuji aktuální data…");
   try {
-    // 1. Nejdřív odešli případné čekající offline změny
     await flushPending();
 
-    // 2. Stáhni kompletní stav návyků ze serveru
     const { data: remoteHabits, error: hErr } = await sb
       .from("habits")
       .select("*")
       .eq("user_id", user.id);
     if (hErr) throw hErr;
 
-    // 3. Stáhni kompletní stav denních záznamů ze serveru
     const { data: remoteLogs, error: lErr } = await sb
       .from("habit_logs")
       .select("*")
@@ -319,7 +351,7 @@ async function pullFromCloud() {
         .map(h => [h.id, h])
     );
 
-    const nextHabits = (remoteHabits || []).map(rh => {
+    const nextHabits = (remoteHabits || []).map((rh, idx) => {
       if (pendingH.has(rh.id)) return pendingH.get(rh.id);
       return {
         id: rh.id,
@@ -331,6 +363,7 @@ async function pullFromCloud() {
         freq_type: rh.freq_type || "daily",
         freq_value: Number(rh.freq_value) || 1,
         note: rh.note || "",
+        sort_order: typeof rh.sort_order === "number" ? rh.sort_order : idx,
         updated_at: rh.updated_at,
         deleted_at: rh.deleted_at
       };
@@ -346,8 +379,9 @@ async function pullFromCloud() {
     for (const rl of remoteLogs || []) {
       if (rl.deleted_at) continue;
       nextLogs[rl.log_date] = nextLogs[rl.log_date] || {};
+      const numVal = Number(rl.value) || 0;
       nextLogs[rl.log_date][rl.habit_id] = {
-        value: Number(rl.value) || 0,
+        value: numVal === 0 ? null : numVal,
         updated_at: rl.updated_at
       };
     }
@@ -379,7 +413,8 @@ window.toggleInfo = (id) => {
 };
 
 window.setVal = async (d, id, v) => {
-  const num = Math.max(0, Number(v) || 0);
+  const trimmed = String(v ?? "").trim();
+  const num = trimmed === "" ? null : Math.max(0, Number(trimmed) || 0);
   const ts = nowISO();
   state.logs[d] = state.logs[d] || {};
   state.logs[d][id] = { value: num, updated_at: ts };
@@ -387,6 +422,36 @@ window.setVal = async (d, id, v) => {
   saveLocal();
   render();
   await pushLogNow(d, id, num);
+};
+
+window.moveHabit = async (id, direction, scope = "all") => {
+  const ordered = normalizeSortOrders();
+  const list = scope === "active"
+    ? ordered.filter(h => h.status === "active")
+    : ordered;
+  const idx = list.findIndex(h => h.id === id);
+  if (idx === -1) return;
+  const targetIdx = idx + direction;
+  if (targetIdx < 0 || targetIdx >= list.length) return;
+
+  const current = list[idx];
+  const neighbor = list[targetIdx];
+
+  const aPos = ordered.findIndex(h => h.id === current.id);
+  const bPos = ordered.findIndex(h => h.id === neighbor.id);
+  if (aPos === -1 || bPos === -1) return;
+
+  [ordered[aPos], ordered[bPos]] = [ordered[bPos], ordered[aPos]];
+  ordered.forEach((h, i) => {
+    h.sort_order = i;
+    h.updated_at = nowISO();
+    state.pendingHabits[h.id] = true;
+  });
+
+  saveLocal();
+  render();
+  await pushHabitNow(current);
+  await pushHabitNow(neighbor);
 };
 
 const shiftDate = (iso, delta) => {
@@ -407,21 +472,26 @@ function updateAuthUI() {
 }
 
 function renderToday() {
-  const active = state.habits.filter(h => !h.deleted_at && h.status === "active");
+  const active = getOrderedHabits().filter(h => h.status === "active");
   if (!active.length) return `<p class="mut">Žádné aktivní návyky pro tento den.</p>`;
-  return active.map(h => {
+  return active.map((h, idx) => {
     const val = getVal(currentDate, h.id);
-    const done = h.type === "boolean" ? val >= 1 : val >= h.target;
+    const done = h.type === "boolean" ? (val ?? 0) >= 1 : (val ?? 0) >= h.target;
     const hasNote = Boolean(h.note && h.note.trim());
     const infoBtn = hasNote ? `<button class="sm" onclick="toggleInfo('${h.id}')">info</button>` : "";
     const infoBox = (hasNote && openInfoIds.has(h.id)) ? `<div class="info-box">${escapeHtml(h.note)}</div>` : "";
+    const inputVal = val == null ? "" : val;
     const ctrl = h.type === "boolean"
       ? `<button onclick="setVal('${currentDate}','${h.id}',${done ? 0 : 1})">${done ? "Splněno ✓" : "Označit"}</button>`
-      : `<button onclick="setVal('${currentDate}','${h.id}',${val + Math.max(1, Math.round(h.target / 4))})">+krok</button>
-         <input type="number" style="width:90px" value="${val}" onchange="setVal('${currentDate}','${h.id}',this.value)" />
+      : `<input type="number" min="0" style="width:95px" value="${inputVal}" placeholder="" onchange="setVal('${currentDate}','${h.id}',this.value)" />
          <span class="mut">/ ${h.target} ${escapeHtml(h.unit)}</span>`;
+    const orderBtns = `
+      <button class="sm" type="button" title="Posunout nahoru" ${idx === 0 ? "disabled" : ""} onclick="moveHabit('${h.id}',-1,'active')">↑</button>
+      <button class="sm" type="button" title="Posunout dolů" ${idx === active.length - 1 ? "disabled" : ""} onclick="moveHabit('${h.id}',1,'active')">↓</button>
+    `;
     return `<div class="card ${done ? "done" : ""}">
       <div class="row">
+        ${orderBtns}
         <strong>${escapeHtml(h.title)}</strong>
         <span class="badge">${h.type === "boolean" ? "ANO/NE" : "Rozsah"}</span>
         <span class="badge">${escapeHtml(freqLabel(h))}</span>
@@ -435,13 +505,17 @@ function renderToday() {
 
 function renderStats() {
   const days = Array.from({ length: 7 }, (_, i) => shiftDate(currentDate, i - 6));
-  const active = state.habits.filter(h => !h.deleted_at && h.status === "active");
+  const ordered = getOrderedHabits();
+  const active = ordered.filter(h => h.status === "active");
   const rows = active.map(h => {
-    const hits = days.filter(d => h.type === "boolean" ? getVal(d, h.id) >= 1 : getVal(d, h.id) >= h.target).length;
+    const hits = days.filter(d => {
+      const v = getVal(d, h.id) ?? 0;
+      return h.type === "boolean" ? v >= 1 : v >= h.target;
+    }).length;
     const pct = Math.round((hits / 7) * 100);
     return `<div class="card"><div><strong>${escapeHtml(h.title)}</strong> <span class="badge">${escapeHtml(freqLabel(h))}</span><div class="mut">Splněno ${hits}/7 dní</div></div><strong>${pct}%</strong></div>`;
   }).join("");
-  const mastered = state.habits.filter(h => !h.deleted_at && h.status === "mastered").map(h => `<span class="badge">${escapeHtml(h.title)}</span>`).join(" ");
+  const mastered = ordered.filter(h => h.status === "mastered").map(h => `<span class="badge">${escapeHtml(h.title)}</span>`).join(" ");
   return rows + `<div class="card card-col"><strong>Trvale platné návyky (bez denního zápisu)</strong><div class="row" style="margin-top:8px">${mastered || '<span class="mut">Žádné</span>'}</div></div>`;
 }
 
@@ -483,10 +557,13 @@ function renderManage() {
     </div>
   </form>`;
 
-  const list = state.habits.filter(h => !h.deleted_at).map(h => `
+  const ordered = getOrderedHabits();
+  const list = ordered.map((h, idx) => `
     <div class="card">
       <div>
         <div class="row">
+          <button class="sm" type="button" title="Posunout nahoru" ${idx === 0 ? "disabled" : ""} onclick="moveHabit('${h.id}',-1,'all')">↑</button>
+          <button class="sm" type="button" title="Posunout dolů" ${idx === ordered.length - 1 ? "disabled" : ""} onclick="moveHabit('${h.id}',1,'all')">↓</button>
           <strong>${escapeHtml(h.title)}</strong>
           <span class="badge">${escapeHtml(freqLabel(h))}</span>
           <span class="badge">${h.status}</span>
@@ -546,7 +623,8 @@ window.saveHabit = async (e) => {
     Object.assign(habit, { title, type, target, unit, freq_type, freq_value, note, updated_at: nowISO() });
     editingId = null;
   } else {
-    habit = { id: "h_" + Date.now(), title, type, target, unit, status: "active", freq_type, freq_value, note, updated_at: nowISO(), deleted_at: null };
+    const maxOrder = state.habits.reduce((m, h) => Math.max(m, Number(h.sort_order) || 0), -1);
+    habit = { id: "h_" + Date.now(), title, type, target, unit, status: "active", freq_type, freq_value, note, sort_order: maxOrder + 1, updated_at: nowISO(), deleted_at: null };
     state.habits.push(habit);
   }
 
@@ -589,7 +667,13 @@ function render() {
   v.innerHTML = activeTab === "today" ? renderToday() : activeTab === "stats" ? renderStats() : renderManage();
 }
 
-document.querySelectorAll(".tab").forEach(b => b.onclick = () => { activeTab = b.dataset.tab; render(); });
+document.querySelectorAll(".tab").forEach(b => b.onclick = () => {
+  activeTab = b.dataset.tab;
+  if (activeTab === "today") {
+    currentDate = todayISO();
+  }
+  render();
+});
 document.getElementById("prevDay").onclick = () => { currentDate = shiftDate(currentDate, -1); render(); };
 document.getElementById("nextDay").onclick = () => { currentDate = shiftDate(currentDate, 1); render(); };
 document.getElementById("datePicker").onchange = (e) => { if (e.target.value) { currentDate = e.target.value; render(); } };
